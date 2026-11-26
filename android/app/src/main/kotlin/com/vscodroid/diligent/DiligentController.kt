@@ -39,7 +39,11 @@ import com.vscodroid.diligent.devices.DeviceLinks
 import com.vscodroid.diligent.health.HealthReport
 import com.vscodroid.diligent.kit.KitProgress
 import com.vscodroid.diligent.kit.KitSession
+import com.vscodroid.diligent.kit.PackInstallQueue
+import com.vscodroid.diligent.kit.ToolchainPackInstaller
 import com.vscodroid.diligent.files.RecentFiles
+import com.vscodroid.diligent.guide.GuideSettings
+import com.vscodroid.diligent.guide.Tip
 import com.vscodroid.diligent.projects.RecentProjects
 import com.vscodroid.diligent.preview.PreviewActivity
 import com.vscodroid.diligent.run.ProjectRunner
@@ -94,12 +98,29 @@ class DiligentController(
         if (view == null) result(null) else view.evaluateJavascript(script) { result(it) }
     }
 
+    /** Low-memory mode, on by default on a 4 GB phone. */
+    val lowMemory by lazy {
+        LowMemorySettings(activity.getSharedPreferences(ViewSettings.PREFS_NAME, Context.MODE_PRIVATE)) {
+            DeviceMemory.totalBytes(activity)
+        }
+    }
+
     /** Projects the editor opened, for the Projects tab. Shared with the tab through [RecentProjects.of]. */
     private val recentProjects by lazy { RecentProjects.of(activity) }
 
+    /** Whether the guided start was offered after the first view choice; beginner mode and its tips. */
+    private val guide by lazy {
+        GuideSettings(activity.getSharedPreferences(ViewSettings.PREFS_NAME, Context.MODE_PRIVATE))
+    }
+
     /** Mobile view's state; the bars and screens draw from it. */
     val shell by lazy {
-        MobileShell(views.view.value).apply { suggestDesktop = views.suggestDesktopOnBigScreens }
+        MobileShell(views.view.value).apply {
+            suggestDesktop = views.suggestDesktopOnBigScreens
+            beginnerMode = guide.beginnerMode
+            dismissedTips = guide.dismissedTips
+            lowMemory = this@DiligentController.lowMemory.enabled
+        }
     }
 
     // -- Run (diligent/run) --
@@ -122,6 +143,11 @@ class DiligentController(
     /** The Setup screen's run (diligent/kit), kept here so it outlives the screen. */
     val kit by lazy {
         KitSession(activity.lifecycleScope, send = { command, args -> editor.run(command, *args) })
+    }
+
+    /** Setup's Languages list, kept here so a Set up all outlives the screen. */
+    val packs by lazy {
+        PackInstallQueue(ToolchainPackInstaller(activity) { activity }, post = { block -> activity.runOnUiThread(block) })
     }
 
     private var topBar: View? = null
@@ -289,6 +315,7 @@ class DiligentController(
                 BackHandler { activity.moveTaskToBack(true) }
                 ChooseViewScreen(onChoose = { view ->
                     switchView(view)
+                    offerGuidedStart(view)
                     behind.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
                     (chooser.parent as? ViewGroup)?.removeView(chooser)
                 })
@@ -298,6 +325,18 @@ class DiligentController(
             chooser,
             ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT),
         )
+    }
+
+    /**
+     * Once, right after the first view choice: the guided start over the
+     * Projects tab. Mobile view only, since Desktop view has no native
+     * screens to show it in; New project offers it there any time later.
+     */
+    private fun offerGuidedStart(view: AppView) {
+        if (view != AppView.Mobile || guide.offered) return
+        guide.offered = true
+        actions.openTab(MobileTab.Projects)
+        shell.guidedStartRequested = true
     }
 
     /**
@@ -399,10 +438,37 @@ class DiligentController(
             views.suggestDesktopOnBigScreens = on
             shell.suggestDesktop = on
         }
+        override fun setBeginnerMode(on: Boolean) {
+            guide.beginnerMode = on
+            shell.beginnerMode = on
+            if (on) {
+                guide.dismissedTips = emptySet()
+                shell.dismissedTips = emptySet()
+            }
+        }
+        override fun dismissTip(tip: Tip) {
+            val closed = shell.dismissedTips + tip
+            guide.dismissedTips = closed
+            shell.dismissedTips = closed
+        }
+        override fun setLowMemory(on: Boolean) {
+            lowMemory.enabled = on
+            shell.lowMemory = on
+            editor.run(LowMemorySettings.COMMAND_APPLY, on)
+        }
+        override fun beforeRun(proceed: () -> Unit) {
+            val available = DeviceMemory.availableBytes(activity)
+            if (LowMemoryPolicy.warnBeforeRun(shell.lowMemory, available)) {
+                shell.memoryWarning = MemoryWarning(LowMemoryPolicy.megabytes(available), proceed)
+            } else {
+                proceed()
+            }
+        }
         override fun editorCommand(command: String, vararg args: Any?) = editor.run(command, *args)
         override val projectsDir: String get() = host.projectsDir
         override val run: RunControl get() = runner
         override val kit: KitSession get() = this@DiligentController.kit
+        override val packs: PackInstallQueue get() = this@DiligentController.packs
 
         // The editor page is http://127.0.0.1:<port>/..., so the WebView's own
         // address names the port without asking the activity.
@@ -421,6 +487,9 @@ class DiligentController(
 
         override fun editorReady() = activity.runOnUiThread {
             editor.editorReady()
+            // Every page load, in either view: the extension keeps the
+            // user's values from the first time and only fills in new keys.
+            editor.run(LowMemorySettings.COMMAND_APPLY, shell.lowMemory)
             // A new page starts in whatever layout its settings say; bring the
             // extension and the native pieces into step with this device's view.
             shell.view?.let { view ->
